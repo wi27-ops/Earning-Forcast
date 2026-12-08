@@ -1,0 +1,36 @@
+﻿project:
+  name: "fiabilite-previsions-dirigeants"
+  seed: 42
+
+tickers:
+  - NVDA
+  - MSFT
+  - CRM
+  - ADBE
+  - CSCO
+  - INTC
+  - AAPL
+  - WMT
+  - HD
+  - NKE
+  - KO
+  - PG
+  - V
+  - UNH
+
+datasets:
+  primary: "kurry/sp500_earnings_transcripts"
+  sandbox: "jlh-ibm/earnings_call"
+  noisy: "Amaanaush/earnings-call-data"
+
+ingestion:
+  min_char_length: 1500
+  truncation_endings:
+    - "..."
+    - "[TRUNCATED]"
+    - "â€¦"
+  output_dir: "data/raw"
+
+temporal_split:
+  train_end_year: 2021
+  val_end_year: 2022
