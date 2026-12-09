@@ -1,171 +1,188 @@
-﻿from __future__ import annotations
-
-import json
-import logging
+﻿import json
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 import yaml
 from datasets import load_dataset
+from huggingface_hub import HfApi, hf_hub_download
 from tqdm import tqdm
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-)
-logger = logging.getLogger(__name__)
+
+def load_config(path: str = "config/settings.yaml") -> dict:
+    with open(path, "r", encoding="utf-8") as file:
+        return yaml.safe_load(file)
 
 
-def load_config(config_path: str = "config/settings.yaml") -> dict[str, Any]:
-    with open(config_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+def get_transcript_text(row: dict) -> tuple[str, bool]:
+    """Return (text, used_structured_content)."""
+    structured = row.get("structured_content")
 
+    if isinstance(structured, str) and structured.strip():
+        try:
+            structured = json.loads(structured)
+        except json.JSONDecodeError:
+            return structured, True
 
-def detect_truncation(text: str | None, min_chars: int, endings: list[str]) -> tuple[bool, str]:
-    if not text or not text.strip():
-        return True, "empty_text"
-    cleaned = text.strip()
-    if len(cleaned) < min_chars:
-        return True, f"short_text(<{min_chars})"
-    for suffix in endings:
-        if cleaned.endswith(suffix):
-            return True, f"ends_with({suffix})"
-    if cleaned[-1] not in {".", "!", "?", '"', "'", ")", "]"}:
-        return True, "unterminated_sentence"
-    return False, "ok"
+    if isinstance(structured, list) and len(structured) > 0:
+        lines = []
+        for turn in structured:
+            if isinstance(turn, dict):
+                speaker = turn.get("speaker") or turn.get("name") or ""
+                speech = turn.get("speech") or turn.get("content") or turn.get("text") or ""
+                if speech:
+                    lines.append(f"[{speaker}] {speech}" if speaker else speech)
+            elif isinstance(turn, str) and turn.strip():
+                lines.append(turn.strip())
+        if lines:
+            return "\n".join(lines), True
 
-
-def extract_text_from_record(record: dict[str, Any]) -> tuple[str, bool]:
-    structured = record.get("structured_content")
-    if structured:
-        if isinstance(structured, str):
-            try:
-                parsed = json.loads(structured)
-            except json.JSONDecodeError:
-                return structured, True
-        else:
-            parsed = structured
-
-        if isinstance(parsed, list):
-            parts = []
-            for turn in parsed:
-                if isinstance(turn, dict):
-                    speaker = turn.get("speaker") or turn.get("name") or ""
-                    speech = turn.get("speech") or turn.get("content") or turn.get("text") or ""
-                    if speech:
-                        prefix = f"[{speaker}] " if speaker else ""
-                        parts.append(f"{prefix}{speech}")
-                elif isinstance(turn, str):
-                    parts.append(turn)
-            if parts:
-                return "\n".join(parts), True
-        elif isinstance(parsed, dict):
-            return json.dumps(parsed, ensure_ascii=False), True
-
-    for col in ("content", "transcript", "text"):
-        val = record.get(col)
-        if isinstance(val, str) and val.strip():
-            return val, False
+    for field in ("content", "transcript", "text"):
+        value = row.get(field)
+        if isinstance(value, str) and value.strip():
+            return value, False
 
     return "", False
 
 
-def ingest_primary_sp500(cfg: dict[str, Any], out_dir: Path) -> pl.DataFrame:
+def looks_truncated(text: str, min_chars: int, bad_endings: list[str]) -> tuple[bool, str]:
+    """Simple heuristic to flag possibly cut-off transcripts."""
+    text = text.strip()
+    if not text:
+        return True, "empty"
+    if len(text) < min_chars:
+        return True, "too_short"
+    for ending in bad_endings:
+        if text.endswith(ending):
+            return True, f"ends_with_{ending}"
+    if text[-1] not in ".!?\"')]":
+        return True, "no_ending_punctuation"
+    return False, "ok"
+
+
+def ingest_sp500(cfg: dict, output_dir: Path) -> pl.DataFrame:
+    """Stream the big S&P 500 dataset and keep only the target tickers."""
     dataset_name = cfg["datasets"]["primary"]
-    target_tickers = {t.upper() for t in cfg["tickers"]}
+    target_tickers = {ticker.upper() for ticker in cfg["tickers"]}
     min_chars = cfg["ingestion"]["min_char_length"]
-    endings = cfg["ingestion"]["truncation_endings"]
+    bad_endings = cfg["ingestion"]["truncation_endings"]
 
-    logger.info("Streaming primary dataset '%s' for %d tickers...", dataset_name, len(target_tickers))
     stream = load_dataset(dataset_name, split="train", streaming=True)
+    kept_rows = []
 
-    rows: list[dict[str, Any]] = []
-    scanned = 0
-
-    for rec in tqdm(stream, desc="Scanning S&P 500 transcripts"):
-        scanned += 1
-        ticker = str(rec.get("symbol") or rec.get("ticker") or "").upper().strip()
+    for row in tqdm(stream, desc="Reading S&P 500"):
+        ticker = str(row.get("symbol") or row.get("ticker") or "").upper().strip()
         if ticker not in target_tickers:
             continue
 
-        raw_text, has_structured = extract_text_from_record(rec)
-        is_truncated, trunc_reason = detect_truncation(raw_text, min_chars, endings)
+        text, used_structured = get_transcript_text(row)
+        is_trunc, reason = looks_truncated(text, min_chars, bad_endings)
 
-        rows.append(
+        kept_rows.append(
             {
-                "source": dataset_name,
                 "ticker": ticker,
-                "company_name": rec.get("company_name") or rec.get("company") or ticker,
-                "year": rec.get("year"),
-                "quarter": rec.get("quarter"),
-                "date": str(rec.get("date") or ""),
-                "has_structured_content": has_structured,
-                "char_len": len(raw_text),
-                "is_truncated": is_truncated,
-                "truncation_reason": trunc_reason,
-                "raw_text": raw_text,
+                "company": row.get("company_name") or row.get("company") or ticker,
+                "year": row.get("year"),
+                "quarter": row.get("quarter"),
+                "date": str(row.get("date") or ""),
+                "used_structured": used_structured,
+                "char_len": len(text),
+                "is_truncated": is_trunc,
+                "trunc_reason": reason,
+                "raw_text": text,
             }
         )
 
-    logger.info("Scanned %d total records -> matched %d transcripts.", scanned, len(rows))
-
-    df = pl.DataFrame(rows)
-    out_path = out_dir / "sp500_14_tickers_raw.parquet"
-    df.write_parquet(out_path)
-    logger.info("Saved primary dataset to %s", out_path)
+    df = pl.DataFrame(kept_rows)
+    df.write_parquet(output_dir / "sp500_14_tickers_raw.parquet")
     return df
 
 
-def ingest_auxiliary_datasets(cfg: dict[str, Any], out_dir: Path) -> None:
+def load_dataset_fallback_files(ds_name: str):
+    """If load_dataset fails due to a legacy script, load data files directly from the repo."""
+    api = HfApi()
+    files = api.list_repo_files(repo_id=ds_name, repo_type="dataset")
+
+    data_files = [
+        f for f in files
+        if f.endswith((".parquet", ".csv", ".json", ".jsonl"))
+    ]
+    if not data_files:
+        raise RuntimeError(f"No direct data files found in {ds_name}. Files: {files}")
+
+    parquet_files = [f for f in data_files if f.endswith(".parquet")]
+    csv_files = [f for f in data_files if f.endswith(".csv")]
+    json_files = [f for f in data_files if f.endswith((".json", ".jsonl"))]
+
+    if parquet_files:
+        local_paths = [hf_hub_download(ds_name, f, repo_type="dataset") for f in parquet_files]
+        return load_dataset("parquet", data_files=local_paths)
+    if csv_files:
+        local_paths = [hf_hub_download(ds_name, f, repo_type="dataset") for f in csv_files]
+        return load_dataset("csv", data_files=local_paths)
+
+    local_paths = [hf_hub_download(ds_name, f, repo_type="dataset") for f in json_files]
+    return load_dataset("json", data_files=local_paths)
+
+
+def ingest_small_datasets(cfg: dict, output_dir: Path) -> None:
+    """Download the smaller datasets used for quick testing and noise inspection."""
     for key in ("sandbox", "noisy"):
         ds_name = cfg["datasets"][key]
-        logger.info("Loading auxiliary dataset '%s'...", ds_name)
-        ds = load_dataset(ds_name)
-        records = []
-        for split_name in ds.keys():
-            for rec in ds[split_name]:
-                row = {"split": split_name}
-                for k, v in rec.items():
-                    row[k] = v if isinstance(v, (str, int, float, bool)) or v is None else json.dumps(v, ensure_ascii=False)
-                records.append(row)
+        print(f"Loading auxiliary dataset: {ds_name}")
+        try:
+            ds = load_dataset(ds_name)
+        except Exception as exc:
+            print(f"Standard load_dataset failed for {ds_name} ({exc}). Trying direct data files...")
+            try:
+                ds = load_dataset_fallback_files(ds_name)
+            except Exception as fallback_exc:
+                print(f"Skipping {ds_name}: could not load automatically ({fallback_exc})")
+                continue
 
-        df = pl.DataFrame(records)
+        rows = []
+        for split_name, split_data in ds.items():
+            for item in split_data:
+                clean_item = {"split": split_name}
+                for col, val in item.items():
+                    if isinstance(val, (list, dict)):
+                        clean_item[col] = json.dumps(val, ensure_ascii=False)
+                    else:
+                        clean_item[col] = val
+                rows.append(clean_item)
+
         safe_name = ds_name.replace("/", "__")
-        out_path = out_dir / f"{key}__{safe_name}.parquet"
-        df.write_parquet(out_path)
-        logger.info("Saved %d rows to %s", df.height, out_path)
+        pl.DataFrame(rows).write_parquet(output_dir / f"{key}__{safe_name}.parquet")
+        print(f"Saved {len(rows)} rows for {ds_name}")
 
 
-def print_audit_summary(df: pl.DataFrame) -> None:
+def print_summary(df: pl.DataFrame) -> None:
     if df.is_empty():
-        logger.warning("No matching records found. Check ticker column names in the HF schema.")
+        print("No rows matched your tickers. Check the ticker column name in the dataset.")
         return
 
     summary = (
         df.group_by("ticker")
         .agg(
-            pl.len().alias("total_transcripts"),
-            pl.col("year").min().alias("min_year"),
-            pl.col("year").max().alias("max_year"),
-            pl.col("has_structured_content").sum().alias("structured_count"),
-            pl.col("is_truncated").sum().alias("truncated_count"),
+            pl.len().alias("transcripts"),
+            pl.col("year").min().alias("from_year"),
+            pl.col("year").max().alias("to_year"),
+            pl.col("is_truncated").sum().alias("truncated"),
             pl.col("char_len").median().cast(pl.Int64).alias("median_chars"),
         )
-        .sort("total_transcripts", descending=True)
+        .sort("transcripts", descending=True)
     )
-    print("\n=== INGESTION AUDIT SUMMARY (14 TARGET TICKERS) ===")
+    print("\n--- Summary per ticker ---")
     print(summary)
 
 
 def main() -> None:
     cfg = load_config()
-    out_dir = Path(cfg["ingestion"]["output_dir"])
-    out_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = Path(cfg["ingestion"]["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    ingest_auxiliary_datasets(cfg, out_dir)
-    df_primary = ingest_primary_sp500(cfg, out_dir)
-    print_audit_summary(df_primary)
+    ingest_small_datasets(cfg, output_dir)
+    df_sp500 = ingest_sp500(cfg, output_dir)
+    print_summary(df_sp500)
 
 
 if __name__ == "__main__":
